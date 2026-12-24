@@ -266,6 +266,14 @@ async fn client_managed_review_keeps_its_pin_and_deadline_after_the_caller_leave
             io.pixel.store(255, Ordering::Relaxed);
             io.confirm(prompt.review_id);
         }
+        if reason == ReviewRejection::Expired {
+            // deskdive-vm: expiry cancels the action and leaves the session usable.
+            let ready = wait_for(SessionState::Ready, &owner).await;
+            assert_eq!(ready.pause_cause, None);
+            assert_eq!(ready.review_id, None);
+            assert!(io.applied.lock().unwrap().is_empty());
+            continue;
+        }
         let paused = wait_for(SessionState::Paused, &owner).await;
         assert_eq!(paused.pause_cause, Some(PauseCause::Review(reason)));
         assert_eq!(paused.grant_owner, None);

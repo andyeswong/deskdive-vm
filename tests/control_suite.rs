@@ -1512,10 +1512,13 @@ async fn check_refresh_rejection(reason: ReviewRejection) {
         until_logged(&io, "capturing").await;
         if reason == Expired {
             tokio::time::advance(config().review_timeout).await;
-            assert_eq!(
-                control.status().await.unwrap().pause_cause,
-                Some(PauseCause::Review(Expired))
-            );
+            // deskdive-vm: expiry cancels the action without pausing the session.
+            let status = control.status().await.unwrap();
+            assert_eq!(status.pause_cause, None);
+            assert_ne!(status.state, SessionState::Paused);
+            assert_eq!(status.review_id, None);
+            assert!(io.applied.lock().unwrap().is_empty());
+            return;
         } else {
             io.brains.lock().unwrap()[0]
                 .1
@@ -8280,7 +8283,10 @@ async fn slow_capture_and_card_presentation_leave_the_full_physical_review_windo
     tokio::time::advance(config().review_timeout - Duration::from_millis(1)).await;
     assert_eq!(control.status().await.unwrap().review_id, Some(id));
     tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
+    // deskdive-vm: expiry cancels the action without pausing the session.
+    let status = control.status().await.unwrap();
+    assert_ne!(status.state, SessionState::Paused);
+    assert_eq!(status.review_id, None);
     assert!(io.applied.lock().unwrap().is_empty());
 }
 

@@ -1835,7 +1835,9 @@ async fn client_managed_review_preserves_the_pin_and_original_deadline() {
                 ));
             }
             let status = host.status().await.unwrap();
-            assert_eq!(status.pause_cause, Some(PauseCause::Review(cause)));
+            // deskdive-vm: expiry leaves the session usable instead of pausing it.
+            let expected = (!expire).then_some(PauseCause::Review(cause));
+            assert_eq!(status.pause_cause, expected);
             assert!(status.grant_owner.is_none());
             assert!(io.applied.lock().unwrap().is_empty());
         }
