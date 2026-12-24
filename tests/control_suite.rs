@@ -1574,11 +1574,12 @@ async fn timeout_does_not_execute_and_late_confirmation_cannot_revive_review() {
     tokio::time::advance(config().review_timeout - Duration::from_millis(1)).await;
     assert_eq!(control.status().await.unwrap().review_id, Some(id));
     tokio::time::advance(Duration::from_millis(1)).await;
-    assert_eq!(control.status().await.unwrap().state, SessionState::Paused);
-    assert_eq!(
-        control.status().await.unwrap().pause_cause,
-        Some(PauseCause::Review(ReviewRejection::Expired))
-    );
+    // deskdive-vm: an expired review cancels only the action; the session
+    // stays usable instead of pausing (DESKDIVE_VM_REVIEW_EXPIRY=pause restores upstream).
+    let status = control.status().await.unwrap();
+    assert_ne!(status.state, SessionState::Paused);
+    assert_eq!(status.pause_cause, None);
+    assert_eq!(status.review_id, None);
     assert!(click_confirm(&io, &control, id).await.is_err());
     io.confirm(id);
     tokio::time::advance(Duration::from_secs(30)).await;

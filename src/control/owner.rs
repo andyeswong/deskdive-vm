@@ -438,7 +438,17 @@ impl Owner {
             tokio::select! {
                 biased;
                 _ = async { tokio::time::sleep_until(deadline.unwrap()).await }, if deadline.is_some() => {
-                    if has_pending {
+                    if has_pending && soft_review_expiry() {
+                        // deskdive-vm: an unanswered Confirm card rejects only the
+                        // pending action. The session returns to Ready so the agent
+                        // keeps working instead of waiting for a manual Resume or a
+                        // new MCP connection. Set DESKDIVE_VM_REVIEW_EXPIRY=pause for
+                        // the upstream behavior.
+                        const EXPIRED: &str = "Confirmation expired. The action was cancelled; the session is still ready.";
+                        self.external_result(Err(ControlError::InvalidRequest(EXPIRED.into())), None);
+                        let _ = self.interrupt_with(Ready, ModelError::Cancelled.into()).await;
+                        self.report_error(EXPIRED);
+                    } else if has_pending {
                         self.status.pause_cause = Some(PauseCause::Review(ReviewRejection::Expired));
                         self.pause_with_error("Confirmation expired. The action was cancelled.").await;
                     } else {
@@ -2032,4 +2042,13 @@ impl Owner {
             (work, Completion::Annotated(reply, result, receipt))
         }));
     }
+}
+
+/// deskdive-vm: whether an expired review cancels only the action (default)
+/// or pauses the whole session like upstream.
+fn soft_review_expiry() -> bool {
+    !matches!(
+        std::env::var("DESKDIVE_VM_REVIEW_EXPIRY").as_deref(),
+        Ok("pause")
+    )
 }
