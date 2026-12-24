@@ -540,6 +540,8 @@ fn tools() -> Value {
             "type":"object","additionalProperties":false,"properties":{
                 "monitor_id":{"type":"string","minLength":1},
                 "include_image":{"type":"boolean","default":true},
+                "send_image":{"type":"boolean","default":true,"description":"false still captures and publishes the frame (so point actions stay grounded) but returns only its metadata and envelope, no JPEG."},
+                "semantic":{"type":"boolean","default":false,"description":"Also attach the UI Automation tree of the foreground window as text."},
                 "source":source,
                 "max_size":{"type":"array","items":positive,"minItems":2,"maxItems":2},
                 "roi":rect,
@@ -550,7 +552,8 @@ fn tools() -> Value {
                 "envelope":envelope,"action":action,"update":update,"coordinates":coordinates,
                 "request_id":{"type":"string","pattern":"^[0-9]+$","description":"Increasing ID for correlated actions, required for turn and hold controls."},
                 "post_action":{"type":"string","enum":["automatic","client_managed"],"default":"automatic","description":"For point moves, clicks and scrolls, client_managed skips optional verification. Local review and progress checks still apply."},
-                "return_observation":{"type":"boolean","default":false,"description":"Return a fresh JPEG after applying a point move, click or scroll. A missing image does not undo the action."}
+                "return_observation":{"type":"boolean","default":false,"description":"Return a fresh JPEG after applying a point move, click or scroll. A missing image does not undo the action."},
+                "send_image":{"type":"boolean","default":true,"description":"With return_observation, false keeps the fresh capture (the next point action is grounded) but returns only its metadata, no JPEG."}
             },"additionalProperties":false}},
         {"name":"overlay_annotate","description":"Append shapes on the captured desktop, including in Guide. An empty list clears the canvas. Unavailable during review.","inputSchema":{
             "type":"object","properties":{"envelope":envelope,"base_revision":number,"request_id":id,"shapes":{"type":"array","items":shape}},"required":["shapes"],"additionalProperties":false}},
@@ -578,6 +581,12 @@ struct Act {
     post_action: PostAction,
     #[serde(default)]
     return_observation: bool,
+    #[serde(default = "default_true")]
+    send_image: bool,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Deserialize)]
@@ -629,6 +638,9 @@ fn params<T: DeserializeOwned>(value: Value) -> Result<T, Value> {
 #[serde(deny_unknown_fields)]
 struct Observe {
     include_image: Option<bool>,
+    send_image: Option<bool>,
+    #[serde(default)]
+    semantic: bool,
     source: Option<ObservationRef>,
     monitor_id: Option<String>,
     max_size: Option<(u32, u32)>,
@@ -869,6 +881,34 @@ impl Dispatcher<'_> {
         Ok((status, session))
     }
 
+    /// The foreground window's UI Automation tree, attached to an image observe.
+    /// A failure is reported inline: the capture itself already succeeded.
+    async fn semantic_text(&self, request: &Observe) -> Value {
+        let result = async {
+            let (_, session) = self.read(true).await?;
+            let caps = session.read_capabilities().await.map_err(host_error)?;
+            let (client, _) = caps.filter(|(_, ops)| ops.semantic_only).ok_or_else(|| {
+                host_error(HostError::Unavailable("semantic_only unavailable".into()))
+            })?;
+            match session
+                .external(ExternalRequest::Observe {
+                    client,
+                    include_image: false,
+                    monitor_id: request.monitor_id.clone(),
+                    roi: None,
+                    max_size: None,
+                    since_observation_id: None,
+                })
+                .await?
+            {
+                ExternalReply::Semantic(snapshot) => Ok(json!(snapshot)),
+                _ => Err(error(-32000, "Expected a semantic snapshot")),
+            }
+        }
+        .await;
+        result.unwrap_or_else(|err| json!({"error": err}))
+    }
+
     async fn observe(&self, request: Observe) -> Result<Value, Value> {
         let include_image = request.include_image.unwrap_or(true);
         let observe = |client| ExternalRequest::Observe {
@@ -969,7 +1009,7 @@ impl Dispatcher<'_> {
                 let monitor_id = token
                     .as_ref()
                     .and_then(|t| t.monitor_id.clone())
-                    .or(request.monitor_id);
+                    .or(request.monitor_id.clone());
                 let (mut meta, image) = encode_observation(obs).await?;
                 header.observation_id = Some(id);
                 meta["monitor_id"] = json!(monitor_id);
@@ -986,7 +1026,10 @@ impl Dispatcher<'_> {
                     source: viewport.map(|v| v.source),
                     cropped,
                 });
-                Ok(image_result(meta, image))
+                if request.semantic {
+                    meta["semantic"] = self.semantic_text(&request).await;
+                }
+                Ok(maybe_image_result(meta, image, request.send_image.unwrap_or(true)))
             }
             ObserveResult::Unchanged { observation_id, .. } => {
                 let mut views = session.views.lock().unwrap();
@@ -1162,7 +1205,7 @@ impl Dispatcher<'_> {
             .submit_with_options(Some(GrantOwner::Mcp), header, update, options)
             .await
             .map_err(host_error)?;
-        submission_result(reply, options.return_observation, &session.views).await
+        submission_result(reply, options.return_observation, act.send_image, &session.views).await
     }
 
     async fn annotate(&self, annotation: Annotate) -> Result<Value, Value> {
@@ -1243,6 +1286,7 @@ impl Dispatcher<'_> {
                 observation: None,
             },
             false,
+            true,
             &session.views,
         )
         .await
@@ -1260,7 +1304,9 @@ impl ClientSession<'_> {
             return Err(error(-32000, "Expected a request result"));
         };
         match state {
-            RequestState::Submitted(reply) => submission_result(*reply, inline, &self.views).await,
+            RequestState::Submitted(reply) => {
+                submission_result(*reply, inline, true, &self.views).await
+            }
             RequestState::Refused(code @ control::RefusalCode::ConfirmationUnavailable) => {
                 let mut data = control::ResultMsg::Failed(code.label().into()).wire_payload();
                 data["request_id"] = json!(request_id);
@@ -1278,6 +1324,7 @@ impl ClientSession<'_> {
 async fn submission_result(
     reply: SubmitReply,
     return_observation: bool,
+    send_image: bool,
     views: &Mutex<ClientViews>,
 ) -> Result<Value, Value> {
     let data = match reply.outcome {
@@ -1325,7 +1372,7 @@ async fn submission_result(
                             cropped: false,
                         });
                         data["observation"] = meta;
-                        return Ok(image_result(data, image));
+                        return Ok(maybe_image_result(data, image, send_image));
                     }
                 }
                 // Losing the image cannot invalidate an applied receipt or verdict.
@@ -1415,6 +1462,14 @@ async fn encode_observation(observation: HostObservation) -> Result<(Value, Stri
         "observation_id": observation.observation_id,
     });
     Ok((meta, data))
+}
+
+fn maybe_image_result(meta: Value, data: String, send_image: bool) -> Value {
+    if send_image {
+        image_result(meta, data)
+    } else {
+        tool_result(meta, false)
+    }
 }
 
 fn image_result(meta: Value, data: String) -> Value {
@@ -1661,6 +1716,27 @@ mod tests {
             assert!(props.contains_key(key), "missing action schema key {key}");
         }
         assert_eq!(props["click"]["properties"]["button"]["type"], "string");
+        assert_eq!(act["inputSchema"]["properties"]["send_image"]["type"], "boolean");
+        let observe = list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|tool| tool["name"] == "desktop_observe")
+            .unwrap();
+        for key in ["send_image", "semantic"] {
+            assert_eq!(observe["inputSchema"]["properties"][key]["type"], "boolean");
+        }
+        let lean = params::<Act>(json!({
+            "action": {"key": {"chord": ["ctrl", "a"]}},
+            "return_observation": true,
+            "send_image": false
+        }))
+        .ok()
+        .unwrap();
+        assert!(lean.return_observation && !lean.send_image);
+        assert!(params::<Act>(json!({"action": {"key": {"chord": ["ctrl", "a"]}}})).ok().unwrap().send_image);
+        let quiet = params::<Observe>(json!({"send_image": false, "semantic": true})).ok().unwrap();
+        assert!(quiet.send_image == Some(false) && quiet.semantic);
         assert!(
             params::<Act>(json!({
                 "action": {
