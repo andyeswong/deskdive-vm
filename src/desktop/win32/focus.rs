@@ -206,10 +206,16 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
     let Ok(_pixels) = PhysicalPixels::enter() else {
         return CheckResult::Unavailable;
     };
-    let Some((hwnd, foreground)) = foreground_identity() else {
-        return CheckResult::Unavailable;
-    };
     let original = &target.evidence;
+    // deskdive-vm: an empty desktop has no foreground window. Upstream refuses
+    // every action then, including the click that would focus something. If the
+    // observation also saw no foreground window, the scene is unchanged: check
+    // the hit target alone. A window that appeared or vanished is still a change.
+    let (hwnd, foreground) = match foreground_identity() {
+        Some((hwnd, foreground)) => (hwnd, Some(foreground)),
+        None if original.foreground.is_none() => (std::ptr::null_mut(), None),
+        None => return CheckResult::Changed,
+    };
     // WindowInfo supplies an HWND and app. Compare a PID only if the
     // observation actually pinned one, as a semantic sample can.
     let scoped = |mut live: WindowIdentity, pin: &Option<WindowIdentity>| {
@@ -232,10 +238,9 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
     let hit = target.anchor.and_then(|(x, y)| {
         let child = unsafe { WindowFromPoint(POINT { x, y }) };
         let root = unsafe { GetAncestor(child, GA_ROOT) };
-        let live = if root == hwnd {
-            foreground.clone()
-        } else {
-            identity(root)?
+        let live = match &foreground {
+            Some(foreground) if root == hwnd => foreground.clone(),
+            _ => identity(root)?,
         };
         Some(scoped(live, &original.hit))
     });
@@ -243,7 +248,7 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
         return CheckResult::Changed;
     }
     let live = SurfaceEvidence {
-        foreground: Some(scoped(foreground, &original.foreground)),
+        foreground: foreground.map(|f| scoped(f, &original.foreground)),
         geometry,
         hit,
         ..*original
