@@ -123,7 +123,7 @@ impl TargetBinding {
             || !identity_available(
                 original.hit.as_ref(),
                 live.hit.as_ref(),
-                native && self.anchor.is_some(),
+                native && self.anchor.is_some() && !(empty_desktop && original.hit.is_none()),
             )
             || (native && !empty_desktop && original.geometry.is_none())
         {
@@ -275,6 +275,17 @@ mod tests {
         // desktop; the hit window is still compared.
         target.evidence = SurfaceEvidence {
             foreground: None,
+            ..original.clone()
+        };
+        assert_eq!(
+            target.check(Native, None, &target.evidence, Some(&point)),
+            Matched
+        );
+        // An empty desktop pins no hit window either.
+        target.evidence = SurfaceEvidence {
+            foreground: None,
+            geometry: None,
+            hit: None,
             ..original.clone()
         };
         assert_eq!(

@@ -235,7 +235,10 @@ pub(super) fn preflight(target: &TargetBinding) -> CheckResult {
         anchor,
         region: None,
     });
-    let hit = target.anchor.and_then(|(x, y)| {
+    // deskdive-vm: an empty-desktop observation pinned no hit window (it has
+    // no foreground to compare against), so there is nothing to sample.
+    let pinned_hit = foreground.is_some() || original.hit.is_some();
+    let hit = target.anchor.filter(|_| pinned_hit).and_then(|(x, y)| {
         let child = unsafe { WindowFromPoint(POINT { x, y }) };
         let root = unsafe { GetAncestor(child, GA_ROOT) };
         let live = match &foreground {
