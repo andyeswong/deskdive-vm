@@ -941,7 +941,20 @@ impl Owner {
                 }
             }
             OverlayEvent::CancelClicked(id) => {
-                let _ = self.cancel_review(id).await;
+                // deskdive-vm: the native card emits CancelClicked by itself when
+                // its countdown ends. That is an expiry, not an operator, so it
+                // gets the same soft handling as the owner's own deadline.
+                let expired = self.pending.as_ref().is_some_and(|p| {
+                    p.prompt.review_id == id && Instant::now() >= p.prompt.deadline
+                });
+                if expired && soft_review_expiry() && self.status.review_id == Some(id) {
+                    const EXPIRED: &str = "Confirmation expired. The action was cancelled; the session is still ready.";
+                    self.external_result(Err(ControlError::InvalidRequest(EXPIRED.into())), None);
+                    let _ = self.interrupt_with(Ready, ModelError::Cancelled.into()).await;
+                    self.report_error(EXPIRED);
+                } else {
+                    let _ = self.cancel_review(id).await;
+                }
             }
             // Only the pending ACP request may consume this event. It can never
             // activate a desktop review, even if both UI identifiers coincide.
