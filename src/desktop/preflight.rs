@@ -107,6 +107,10 @@ impl TargetBinding {
             return Changed;
         }
         let native = kind == SurfaceKind::Native;
+        // deskdive-vm: no foreground window when observed and none now is an
+        // unchanged empty desktop. It has no focus identity or geometry to pin;
+        // the window under the anchor is still compared below.
+        let empty_desktop = native && original.foreground.is_none() && live.foreground.is_none();
         let sampled_region = sampled.and_then(|p| p.region);
         if kind == SurfaceKind::ExternalCapture
             || (self.anchor.is_some() && sampled.is_none())
@@ -114,14 +118,14 @@ impl TargetBinding {
             || !identity_available(
                 original.foreground.as_ref(),
                 live.foreground.as_ref(),
-                native,
+                native && !empty_desktop,
             )
             || !identity_available(
                 original.hit.as_ref(),
                 live.hit.as_ref(),
                 native && self.anchor.is_some(),
             )
-            || (native && original.geometry.is_none())
+            || (native && !empty_desktop && original.geometry.is_none())
         {
             return Unavailable;
         }
@@ -267,11 +271,23 @@ mod tests {
         let mut target = pin();
         let point = sample(&target);
         let original = target.evidence.clone();
+        // deskdive-vm: no foreground before and after is an unchanged empty
+        // desktop; the hit window is still compared.
+        target.evidence = SurfaceEvidence {
+            foreground: None,
+            ..original.clone()
+        };
+        assert_eq!(
+            target.check(Native, None, &target.evidence, Some(&point)),
+            Matched
+        );
+        let mut appeared = target.evidence.clone();
+        appeared.foreground = original.foreground.clone();
+        assert_ne!(
+            target.check(Native, None, &appeared, Some(&point)),
+            Matched
+        );
         for incomplete in [
-            SurfaceEvidence {
-                foreground: None,
-                ..original.clone()
-            },
             SurfaceEvidence {
                 geometry: None,
                 ..original.clone()
